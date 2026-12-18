@@ -47,7 +47,8 @@ waiting for server to shut down.... done
 server stopped
 
 $ LIBPQ_TMP=/var/lib/pgsql/tmp/libpq_tmp \
-  /usr/pgsql-19-hrs/bin/psql \
+  LD_PRELOAD=/usr/pgsql-19-hrs/lib/libpq.so \
+  psql \
   "host=127.0.0.1,downhost,10.0.2.15 port=5434,5433,5432 dbname=db1 connect_timeout=5 host_recheck_seconds=10 load_balance_hosts=random" \
   -c 'SELECT inet_server_addr(), inet_server_port();'
 psql: error: connection to server at "127.0.0.1", port 5434 failed: Connection refused
@@ -57,8 +58,13 @@ connection to server at "downhost" (192.168.56.102), port 5433 failed: Connectio
 connection to server at "10.0.2.15", port 5432 failed: Connection refused
         Is the server running on that host and accepting TCP/IP connections?
 
+$ ls /var/lib/pgsql/tmp/libpq_tmp/
+libpq_status.downhost-5433    libpq_status.10.0.2.15-5432  
+libpq_status.127.0.0.1-5434
+
 $ LIBPQ_TMP=/var/lib/pgsql/tmp/libpq_tmp \
-  /usr/pgsql-19-hrs/bin/psql \
+  LD_PRELOAD=/usr/pgsql-19-hrs/lib/libpq.so \
+  psql \
   "host=127.0.0.1,192.downhost,10.0.2.15 port=5434,5433,5432 dbname=db1 connect_timeout=5 host_recheck_seconds=10 load_balance_hosts=random" \
   -c 'SELECT inet_server_addr(), inet_server_port();'
 psql: error: Skip try to connect to host: 127.0.0.1
