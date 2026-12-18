@@ -1,0 +1,251 @@
+diff --git a/doc/src/sgml/libpq.sgml b/doc/src/sgml/libpq.sgml
+index e17f18b9ea4..e3f81ad1ad4 100644
+--- a/doc/src/sgml/libpq.sgml
++++ b/doc/src/sgml/libpq.sgml
+@@ -2455,6 +2455,21 @@ postgresql://%2Fvar%2Flib%2Fpostgresql/dbname
+       </listitem>
+      </varlistentry>
+ 
++     <varlistentry id="libpq-connect-host-recheck-timeout" xreflabel="host_recheck_timeout">
++      <term><literal>host_recheck_timeout</literal></term>
++      <listitem>
++       <para>
++        Controls the maximum time (in seconds) to remember that a connection to
++        a host failed. If this option is set, a status file such as
++        "libpq_status.dbhost-5432" is created when a connection fails, and
++        this file is used to determine whether to skip the next connection attempt.
++        By default, the directory where status files are written is the OS's
++        temporary file directory, but it can also be specified using the LIBPQ_TMP
++        environment variable.
++       </para>
++      </listitem>
++     </varlistentry>
++
+      <varlistentry id="libpq-connect-oauth-issuer" xreflabel="oauth_issuer">
+       <term><literal>oauth_issuer</literal></term>
+       <listitem>
+diff --git a/src/interfaces/libpq/fe-connect.c b/src/interfaces/libpq/fe-connect.c
+index 3d02086566c..f3a78a6c2c3 100644
+--- a/src/interfaces/libpq/fe-connect.c
++++ b/src/interfaces/libpq/fe-connect.c
+@@ -416,6 +416,10 @@ static const internalPQconninfoOption PQconninfoOptions[] = {
+ 		"SSL-Key-Log-File", "D", 64,
+ 	offsetof(struct pg_conn, sslkeylogfile)},
+ 
++	{"host_recheck_seconds", NULL, NULL, NULL,
++		"Host recheck secounds", "", 10,
++	offsetof(struct pg_conn, host_recheck_seconds)},
++
+ 	/* Terminating entry --- MUST BE LAST */
+ 	{NULL, NULL, NULL, NULL,
+ 	NULL, NULL, 0}
+@@ -510,6 +514,8 @@ static void default_threadlock(int acquire);
+ static bool sslVerifyProtocolVersion(const char *version);
+ static bool sslVerifyProtocolRange(const char *min, const char *max);
+ static bool pqParseProtocolVersion(const char *value, ProtocolVersion *result, PGconn *conn, const char *context);
++static int	process_host_recheck_seconds(PGconn *conn);
++static int	write_host_recheck_status_file(PGconn *conn);
+ 
+ 
+ /* global variable because fe-auth.c needs to access it */
+@@ -2118,6 +2124,22 @@ pqConnectOptions2(PGconn *conn)
+ 		}
+ 	}
+ 
++	/*
++	 * validate host_recheck_seconds option
++	 */
++	if (conn->host_recheck_seconds)
++	{
++		uint32  u32;
++		if (sscanf(conn->host_recheck_seconds, "%" SCNu32, &u32) != 1)
++		{
++			conn->status = CONNECTION_BAD;
++			libpq_append_conn_error(conn, "invalid %s value: \"%s\"",
++									"host_recheck_seconds",
++									conn->host_recheck_seconds);
++			return false;
++		}
++	}
++
+ 	if (conn->min_protocol_version)
+ 	{
+ 		if (!pqParseProtocolVersion(conn->min_protocol_version, &conn->min_pversion, conn, "min_protocol_version"))
+@@ -3254,11 +3276,31 @@ keep_going:						/* We will come back to here until there is
+ 					 */
+ 					if (conn->whichaddr == conn->naddr)
+ 					{
++						/* write status file for host_recheck_status */
++						if (conn->host_recheck_seconds)
++							if (-1 == write_host_recheck_status_file(conn))
++								goto error_return;
++
+ 						conn->try_next_host = true;
+ 						goto keep_going;
+ 					}
+ 					addr_cur = &conn->addr[conn->whichaddr];
+ 
++					/*
++					 * check for host_recheck_recounds parameter
++					 */
++					if (conn->host_recheck_seconds)
++					{
++						int ret = process_host_recheck_seconds(conn);
++						if (ret == 1) {
++							libpq_append_conn_error(conn, "Skip try to connect to host: %s", conn->connhost[conn->whichhost].host);
++							conn->try_next_host = true;
++							goto keep_going;
++						} else if (ret == -1) {
++							goto error_return;
++						}
++					}
++
+ 					/* Remember current address for possible use later */
+ 					memcpy(&conn->raddr, &addr_cur->addr, sizeof(SockAddr));
+ 
+@@ -8307,6 +8349,133 @@ pqParseProtocolVersion(const char *value, ProtocolVersion *result, PGconn *conn,
+ 	return false;
+ }
+ 
++
++/*
++ * Process host_recheck_seconds parameter.
++ * Return 1 if valid status file corresponded to the addrinfo exists.
++ * Return 0 if this function does not affect connection attempts.
++ * Return -1 if an error occurs that requires the connection to be aborted.
++ */
++static int
++process_host_recheck_seconds(PGconn *conn)
++{
++	int			hostRecheckSeconds;
++	char	   *path_buf;
++	int			path_len;
++	FILE	   *fp;
++	pg_usec_time_t file_ts,
++				current_ts;
++	pg_conn_host *ch = &conn->connhost[conn->whichhost];
++	bool		r;
++	const char *tmpdir = getenv("LIBPQ_TMP");
++
++#ifndef WIN32
++	if (!tmpdir)
++	{
++		tmpdir = getenv("TMPDIR");
++		if (!tmpdir)
++			tmpdir = "/tmp";
++	}
++#else
++	char		tmpdir_win[MAXPGPATH];
++	int			ret;
++
++	if (!tmpdir)
++	{
++		ret = GetTempPath(MAXPGPATH, tmpdir_win);
++		if (ret == 0 || ret > MAXPGPATH)
++		{
++			libpq_append_conn_error(conn, "could not get temp path for libpq_status files");
++			return -1;
++		}
++		tmpdir = tmpdir_win;
++	}
++#endif
++
++	current_ts = PQgetCurrentTimeUSec();
++	r = pqParseIntParam(conn->host_recheck_seconds, &hostRecheckSeconds,
++					conn, "host_recheck_seconds");
++	if (!r)
++	{
++		conn->host_recheck_seconds = NULL;
++		return 0;
++	}
++	path_len = strlen(tmpdir) + 1 + sizeof("lbpq_status.") + 255 + 8;
++	path_buf = malloc(path_len + 1);
++	snprintf(path_buf, path_len, "%s/libpq_status.%s-%s", tmpdir, ch->host, ch->port);
++	if (!(fp = fopen(path_buf, "r")))
++	{
++		free(path_buf);
++		return 0;
++	}
++	if ((fscanf(fp, "%" SCNd64, &file_ts) != 1) ||
++		file_ts + INT64CONST(1000000) * hostRecheckSeconds < current_ts)
++	{
++		fclose(fp);
++		unlink(path_buf);
++		free(path_buf);
++		return 0;
++	}
++
++	fclose(fp);
++	free(path_buf);
++	return 1;
++}
++
++/*
++ * write a status file for host_recheck_seconds parameter.
++ */
++static int
++write_host_recheck_status_file(PGconn *conn)
++{
++	char	   *path_buf;
++	int			path_len;
++	FILE	   *fp;
++	pg_usec_time_t current_ts;
++	pg_conn_host *ch = &conn->connhost[conn->whichhost];
++	const char *tmpdir = getenv("LIBPQ_TMP");
++
++#ifndef WIN32
++	if (!tmpdir)
++	{
++		tmpdir = getenv("TMPDIR");
++		if (!tmpdir)
++			tmpdir = "/tmp";
++	}
++#else
++	char		tmpdir_win[MAXPGPATH];
++	int			ret;
++
++	if (!tmpdir)
++	{
++		ret = GetTempPath(MAXPGPATH, tmpdir_win);
++		if (ret == 0 || ret > MAXPGPATH)
++		{
++			libpq_append_conn_error(conn, "could not get temp path for libpq_status files");
++			return -1;
++		}
++		tmpdir = tmpdir_win;
++	}
++#endif
++
++	current_ts = PQgetCurrentTimeUSec();
++	path_len = strlen(tmpdir) + 1 + sizeof("lbpq_status.") + 255 + 8;
++	path_buf = malloc(path_len + 1);
++	snprintf(path_buf, path_len, "%s/libpq_status.%s-%s", tmpdir, ch->host, ch->port);
++	if (!(fp = fopen(path_buf, "w")))
++	{
++		libpq_append_conn_error(conn, "could not write status file: %s", path_buf);
++		free(path_buf);
++		return -1;
++	}
++	fprintf(fp, "%" PRId64, current_ts);
++
++	fclose(fp);
++	free(path_buf);
++	return 0;
++}
++
++
+ /*
+  * To keep the API consistent, the locking stubs are always provided, even
+  * if they are not required.
+diff --git a/src/interfaces/libpq/libpq-int.h b/src/interfaces/libpq/libpq-int.h
+index 750dfab2d40..1b8cfea6380 100644
+--- a/src/interfaces/libpq/libpq-int.h
++++ b/src/interfaces/libpq/libpq-int.h
+@@ -430,6 +430,7 @@ struct pg_conn
+ 	char	   *scram_client_key;	/* base64-encoded SCRAM client key */
+ 	char	   *scram_server_key;	/* base64-encoded SCRAM server key */
+ 	char	   *sslkeylogfile;	/* where should the client write ssl keylogs */
++	char	   *host_recheck_seconds;	/* timeout of host status cache */
+ 
+ 	bool		cancelRequest;	/* true if this connection is used to send a
+ 								 * cancel request, instead of being a normal
