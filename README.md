@@ -14,6 +14,9 @@ Description
 
 Connection parameter `host_recheck_seconds` controls the maximum time (in seconds) to remember that a connection to a host failed. If this option is set, a status file such as `libpq_status.dbhost-5432` is created when a connection fails, and this file is used to determine whether to skip the next connection attempt.
 
+Connection failures resulting from a mismatch in `target_session_attrs` are
+excluded from this caching.
+
 By default, the directory where status files are written is the OS's temporary file directory, but it can also be specified using the `LIBPQ_TMP` environment variable.
 
 Usage example
