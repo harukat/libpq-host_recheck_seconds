@@ -110,7 +110,7 @@ index 3d02086566c..f3a78a6c2c3 100644
 +
 +/*
 + * Process host_recheck_seconds parameter.
-+ * Return 1 if valid status file corresponded to the addrinfo exists.
++ * Return 1 if valid status file corresponded to the host/port exists.
 + * Return 0 if this function does not affect connection attempts.
 + * Return -1 if an error occurs that requires the connection to be aborted.
 + */
